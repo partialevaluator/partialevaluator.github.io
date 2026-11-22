@@ -1,6 +1,6 @@
 baseURL: "https://partialevaluator.github.io/"
 languageCode: "en-us"
-title: "partialevaluator"
+title: "Partial Evaluator"
 theme: ["PaperMod"]
 
 pagination:
@@ -17,7 +17,7 @@ minify:
 
 params:
   env: production
-  title: "partialevaluator"
+  title: "Partial Evaluator"
   description: "Notes on abstract machines, programming languages, and computer architecture."
   defaultTheme: auto
   ShowReadingTime: true
