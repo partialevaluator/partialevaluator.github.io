@@ -47,3 +47,7 @@ menu:
       name: Tags
       url: /tags/
       weight: 30
+    - identifier: contact
+      name: Contact
+      url: /contact/
+      weight: 40
