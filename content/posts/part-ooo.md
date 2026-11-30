@@ -1,7 +1,7 @@
 ---
 title: "Partially Out of Order"
 date: 1970-01-02T00:00:00Z
-draft: true
+draft: false
 summary: "Execution order is not a binary choice between in-order and out-of-order. Using the minimal scalar machine from Dataflow and Control Flow, we separate program order, issue order, and retire order to see where partial out-of-order execution lives."
 ShowToc: true
 ---
