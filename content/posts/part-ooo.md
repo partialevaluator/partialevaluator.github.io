@@ -1,6 +1,6 @@
 ---
 title: "Partially Out of Order"
-date: 1970-01-01T00:00:00Z
+date: 1970-01-02T00:00:00Z
 draft: true
 summary: "Execution order is not a binary choice between in-order and out-of-order. Using the minimal scalar machine from Dataflow and Control Flow, we separate program order, issue order, and retire order to see where partial out-of-order execution lives."
 ShowToc: true
@@ -128,9 +128,13 @@ Since retirement is still unconstrained by control-flow speculation, instruction
 
 ## Multi-Issue Control-Flow (`1 = 3 ≠ 2`)
 
-Now add the **Control Flow** tier (`jnz`, `jump as`, `to_addr`, and dynamic memory access) to a multi-issue machine. To keep a multi-issue control-flow machine busy, it must execute speculatively past unresolved branches and addresses. Issue order stays independent of program order (`1 ≠ 2`) so ready instructions can run without waiting.
+Now add the **Control Flow** tier (`jnz`, `jump as`, `to_addr`, and dynamic memory access) to a multi-issue machine. In [Post 1](/posts/expressiveness-of-dataflow-and-controlflow/), we showed that dynamic branching and dynamic addressing are interconvertible: dynamic branching reshapes **which nodes** exist in the dataflow graph, while dynamic addressing reshapes **which edges** connect them through memory.
 
-Take the same loop, but replace the fixed bound `4` with a dynamic loop count `n` loaded from memory:
+To keep a multi-issue control-flow machine busy, it must speculate past both kinds of uncertainty (`1 ≠ 2`)—and either capability alone is enough to pull retire order back to program order (`1 = 3`).
+
+### Dynamic Branching
+
+Take our original loop, and replace the fixed bound `4` with a dynamic loop count `n` loaded from memory:
 
 ```ocaml
 let n = !len in
@@ -181,16 +185,62 @@ Issue order   (2): 15, 16, 17, 13, 14
 Retire order  (3): 13, 14, 15, 16, 17
 ```
 
-## The Design Space
+### Dynamic Addressing
 
-Putting all four regimes side by side shows how "out-of-order" splits along the boundary between Dataflow and Control Flow:
+Now strip `jnz` back out. Keep the fixed loop bound `0..3` so the loop unrolls completely with **zero dynamic branches**, and introduce `to_addr` only on the store destination via an index array `idx`:
 
-| Machine | Order Relation | Issue (Start of Execution) | Retire (Commit) |
+```ocaml
+for k = 0 to 3 do
+  c.(idx.(k)) <- a.(k) * b.(k) + c.(k)
+done
+```
+
+Unrolling `k=0` and the start of `k=1` gives a branch-free instruction stream:
+
+```txt
+// k=0
+load    r1, [A + 0]       // k=0, i=0
+load    r2, [B + 0]       // k=0, i=1
+load    r3, [C + 0]       // k=0, i=2
+mul     r4, r1, r2        // k=0, i=3
+add     r5, r4, r3        // k=0, i=4  (retires; r1..r4 are now free)
+load    rp, [IDX + 0]     // k=0, i=5  (slow: cache miss on idx[0])
+add     tp, rp, C         // k=0, i=6  (stalled on rp)
+to_addr ap, tp            // k=0, i=7  (stalled on tp)
+store   [ap], r5          // k=0, i=8  (stalled on ap: target address unknown)
+
+// k=1 (unrolled directly after k=0; no branch)
+load    r1, [A + 1]       // k=1, i=9
+load    r2, [B + 1]       // k=1, i=10
+load    r3, [C + 1]       // k=1, i=11 (speculative: does ap == C + 1?)
+```
+
+Here, every instruction in `k=1` is guaranteed to exist—there is no branch to mispredict. Suppose `i=0`–`i=4` have retired (freeing `r1`–`r4`), while `i=5` (`load rp, [IDX + 0]`) misses in cache, stalling `i=6`, `i=7`, and `i=8` (`store [ap], r5`).
+
+Until `ap` is computed, the machine does not know whether `i=8` writes to `[C + 1]`—that is, whether a **memory dependency edge** connects `i=8` to `i=11` (`load r3, [C + 1]`). Predicting no aliasing (`ap ≠ C + 1`), it speculatively issues `i=9`, `i=10`, and `i=11` ahead of `i=6`–`i=8`. Even if they finish first, they **cannot retire** until `ap` resolves in program order: if `idx.(0)` turns out to be `1`, then `ap = C + 1`, `i=11` read stale memory along the wrong dataflow graph, and its result must be rolled back:
+
+```txt
+Program order (1): 6, 7, 8, 9, 10, 11
+Issue order   (2): 9, 10, 11, 6, 7, 8
+Retire order  (3): 6, 7, 8, 9, 10, 11
+```
+
+## A grid meme: What is OoO
+
+|                             | **Issue Purist** (`1 = 2`)                      | **Issue Neutral** | **Issue Rebel** (`1 ≠ 2`)                           |
+| :-------------------------- | :---------------------------------------------- | :---------------- | :-------------------------------------------------- |
+| **Retire Purist** (`1 = 3`) | **Single-Issue In-Order** (`1 = 2 = 3`)         | *Coming soon*     | **Multi-Issue Control-Flow** (`1 = 3 ≠ 2`)          |
+| **Retire Neutral**          | *Coming soon*                                   | *Coming soon*     | *Coming soon*                                       |
+| **Retire Rebel** (`1 ≠ 3`)  | **In-Order Multi-Issue Dataflow** (`1 = 2 ≠ 3`) | *Coming soon*     | **Out-of-Order Multi-Issue Dataflow** (`1 ≠ 2 ≠ 3`) |
+
+<!-- 
+| | **Issue Purist** (`1 = 2`) | **Issue Neutral** *(Static / Scoped)* | **Issue Rebel** (`1 ≠ 2`) |
 | :--- | :--- | :--- | :--- |
-| **Single-Issue (Dataflow or Control-Flow)** | `1 = 2 = 3` | In-order | In-order |
-| **In-Order Multi-Issue Dataflow** | `1 = 2 ≠ 3` | In-order | Out-of-order |
-| **Out-of-Order Multi-Issue Dataflow** | `1 ≠ 2 ≠ 3` | Out-of-order | Out-of-order |
-| **Multi-Issue Control-Flow** (classic OoO) | `1 = 3 ≠ 2` | Out-of-order | In-order |
+| **Retire Purist** (`1 = 3`) | **Single-Issue In-Order** (`1 = 2 = 3`) — *"One at a time, as intended."* | **VLIW / Static Scheduling** — *"The compiler already reordered it—trust me."* | **Classic OoO CPU (ROB)** (`1 = 3 ≠ 2`) — *"Chaos inside, pretend it was in-order at commit."* |
+| **Retire Neutral** *(Fences / Barriers)* | **In-Order + Non-Blocking Loads** — *"Line up at the door, sync at the fence."* | **GPU / SIMT + Scoreboard** — *"Overlap everything, meet at `bar.sync`."* | **Decoupled Access / Execute** — *"Address and value streams racing independently."* |
+| **Retire Rebel** (`1 ≠ 3`) | **In-Order Multi-Issue Dataflow** (`1 = 2 ≠ 3`) — *"Enter in order, leave whenever you're done."* | **Systolic Array / CGRA** — *"What is a program counter?"* | **Out-of-Order Multi-Issue Dataflow** (`1 ≠ 2 ≠ 3`) — *"Program order is a social construct."* | -->
+
+*(Notice the fifth mathematical partition of `{1, 2, 3}`—`1 ≠ 2 = 3`—is absent as a design regime. Tying retirement to a dynamic issue order rather than `1` neither recovers program causality for Control Flow nor frees execution for Dataflow; it only appears by coincidence inside `1 ≠ 2 ≠ 3` when every instruction happens to have identical latency.)*
 
 Stepping back from hardware mechanisms, the three orders play fundamentally different roles:
 
@@ -198,8 +248,6 @@ Stepping back from hardware mechanisms, the three orders play fundamentally diff
 - **Issue order (`2`)** is the order of *evaluation*—when a transition computes its result.
 - **Retire order (`3`)** is the order of *commitment*—when a transition permanently mutates state.
 
-In **Dataflow (first-order)**, the transition graph is fixed upfront; every encoded transition is guaranteed to happen. Execution is governed only by the *partial order* of data dependencies, never by the *total order* of encoding (`1`). Once transitions overlap, commitment (`3`) has no obligation to preserve `1` (`1 = 2 ≠ 3`), and freeing evaluation (`2`) as well erases `1` from execution altogether (`1 ≠ 2 ≠ 3`).
+In **Dataflow (first-order)**, both the nodes and the edges of the transition graph are fixed upfront. Execution is governed only by the *partial order* of data dependencies, never by the *total order* of encoding (`1`). Once transitions overlap, commitment (`3`) has no obligation to preserve `1` (`1 = 2 ≠ 3`), and freeing evaluation (`2`) as well erases `1` from execution altogether (`1 ≠ 2 ≠ 3`).
 
-In **Control Flow (second-order)**, transitions decide whether subsequent transitions *exist at all*. That binds existence back to `1`: whether transition `i` belongs to the computation is only settled after every prior second-order transition in `1` has resolved. A machine can still untether evaluation (`2`) from `1` by computing transitions speculatively (`1 ≠ 2`), **but it cannot untether commitment (`3`) from `1`**. Until its existence is confirmed in program order, a completed transition is only a hypothesis, not a state change (`1 = 3`).
-
-What we call "out-of-order execution" in cpu context (`1 = 3 ≠ 2`) is therefore only **partially out of order**—unordered in evaluation, strictly ordered in commitment, and dual to `1 = 2 ≠ 3`. Full freedom from program order (`1 ≠ 2 ≠ 3`) belongs exclusively to first-order machines. **Second-order expressiveness carries an irreducible ordering tax**: the power to dynamically reshape computation requires preserving the order in which those choices unfold.
+In **Control Flow (second-order)**, transitions dynamically reshape that graph—deciding whether subsequent transitions *exist* (dynamic branching) or which state dependencies *connect* them (dynamic addressing). Both bind validity back to `1`: whether transition `i` evaluated the right node on the right inputs is only settled after every prior second-order transition in `1` has resolved. A machine can still untether evaluation (`2`) from `1` by computing transitions speculatively (`1 ≠ 2`), **but it cannot untether commitment (`3`) from `1`**. Until the graph ahead of it is confirmed in program order, a completed transition is only a hypothesis, not a state change (`1 = 3`). What we call "out-of-order execution" in conventional CPU context (`1 = 3 ≠ 2`) is therefore only **partially out of order**—unordered in evaluation, strictly ordered in commitment, and dual to `1 = 2 ≠ 3`. 
